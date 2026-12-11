@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "proton-wg"
+version = "1.0.0"
+description = "Generate WireGuard configs for ProtonVPN servers available to your account automatically."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "aiohttp",
+    "bcrypt",
+    "cryptography",
+    "distro",
+    "jinja2",
+    "pynacl",
+    "pyopenssl",
+    "python-gnupg",
+    "requests",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pyflakes", "vulture", "isort"]
+
+[project.scripts]
+proton-wg = "proton_wg.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "vendor"]
+
+[tool.isort]
+profile = "black"
+line_length = 130
+
+[tool.vulture]
+paths = ["src"]
+min_confidence = 80
