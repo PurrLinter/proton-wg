@@ -17,7 +17,8 @@ from proton_wg.ui import ui
 JOB_FILE_NAME = ".proton-job.json"
 JOB_VERSION = 2
 JOB_SERVER_FIELDS = ("name", "device_name", "tier", "entry_ip", "exit_ip", "public_key", "load", "ping", "open_ports",
-                     "ports_tested", "icmp_ok", "icmp_rtt", "score", "udp_ports", "endpoint_ports", "port_source")
+                     "ports_tested", "icmp_ok", "icmp_rtt", "score", "udp_ports", "endpoint_ports", "port_source",
+                     "exit_country", "entry_country", "kind", "extras", "replace_paths", "rank", "revoke_serial")
 
 
 def job_path(options: Options) -> Path:
@@ -111,7 +112,7 @@ def offer_resume(options: Options):
         return None
 
     ui.say(f"job: an unfinished job from {job.get('created', '?')} was found ({job_path(options)}):")
-    ui.say(f"  {len(job['pending']) - len(remaining)} of {len(job['pending'])} server(s) done, {len(remaining)} left (servers: {job.get('serversMode', '?')}, last update {job.get('updated', '?')})")
+    ui.say(f"  {len(job['pending']) - len(remaining)} of {len(job['pending'])} server(s) done, {len(remaining)} left (servers: {job.get('servers_mode', '?')}, last update {job.get('updated', '?')})")
 
     if (options.resume is True):
         choice = True

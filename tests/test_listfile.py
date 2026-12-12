@@ -1,26 +1,7 @@
-from proton_wg.servers.listfile import (get_ping_text, get_port_text, match_server_list, parse_saved_ping,
-                                        read_server_list, server_summary, write_server_list)
+import pytest
 
-
-def test_parse_saved_ping_full_line():
-    info = parse_saved_ping(["load=5", "ping=23ms", "score=40", "icmp=20ms", "tcp=443:25ms,8443:30ms", "wgports=443"])
-    assert info == {"ping": 23.0, "icmpOk": True, "icmpRtt": 20.0, "tcp": {443: 25.0, 8443: 30.0}}
-
-
-def test_parse_saved_ping_icmp_no_and_tcp_none():
-    info = parse_saved_ping(["ping=10ms", "icmp=no", "tcp=none"])
-    assert info["icmpOk"] is False and info["icmpRtt"] is None
-    assert info["tcp"] == {}
-
-
-def test_parse_saved_ping_older_formats():
-    info = parse_saved_ping(["ping=50ms", "icmp=yes", "tcp=443,7770"])
-    assert info["icmpOk"] is True and info["icmpRtt"] == 50.0
-    assert info["tcp"] == {443: 50.0, 7770: 50.0}
-
-
-def test_parse_saved_ping_without_ping_is_none():
-    assert parse_saved_ping(["load=5", "exit=1.1.1.1"]) is None
+from proton_wg.servers.listfile import (get_ping_text, get_port_text, match_server_list, read_server_list,
+                                        server_summary, write_server_list)
 
 
 def test_ping_and_port_text(make_server):
@@ -38,47 +19,71 @@ def test_server_summary_contains_identifying_fields(make_server):
         assert part in text
 
 
+def test_list_file_is_json_with_one_object_per_server(tmp_path, make_server):
+    import json
+    path = tmp_path / "list.json"
+    write_server_list(path, [make_server("NL#1", "1.1.1.1", ping = 10.0, score = 40, icmp_ok = True, icmp_rtt = 9.0,
+                                         open_ports = {443: 11.0}, endpoint_ports = [443, 51820], exit_country = "NL",
+                                         extras = ["p2p"], rank = 3)],
+                      free_only = False, sort_note = "best first", limit_note = "best 15 (default)")
+    document = json.loads(path.read_text(encoding = "utf-8"))
+    assert document["schema"] == "proton-wg/servers/2" and document["count"] == 1
+    assert document["plan_servers"] == "all" and document["limit"] == "best 15 (default)" and document["sorted"] == "best first"
+    (row,) = document["servers"]
+    assert row["rank"] == 3 and row["server"] == "NL#1" and row["config"] == "03-NL-55"
+    assert row["country"] == "NL" and row["type"] == "normal" and row["features"] == ["p2p"]
+    assert row["entry_ip"] == "1.1.1.1" and row["score"] == 40 and row["ping_ms"] == 10 and row["icmp_ms"] == 9
+    assert row["tcp_ports"] == {"443": 11} and row["wireguard_ports"] == [443, 51820]
+
+
+def test_unknown_values_are_null_not_empty_strings(tmp_path, make_server):
+    import json
+    path = tmp_path / "list.json"
+    write_server_list(path, [make_server("NL#1", "1.1.1.1")], free_only = True)
+    (row,) = json.loads(path.read_text())["servers"]
+    assert row["ping_ms"] is None and row["icmp_ms"] is None and row["tcp_ports"] == {} and row["wireguard_ports"] == []
+    assert json.loads(path.read_text())["plan_servers"] == "free"
+
+
+def test_rank_defaults_to_the_row_number(tmp_path, make_server):
+    import json
+    path = tmp_path / "list.json"
+    write_server_list(path, [make_server("A#1", "1.1.1.1"), make_server("B#2", "2.2.2.2")], free_only = False)
+    assert [row["rank"] for row in json.loads(path.read_text())["servers"]] == [1, 2]
+
+
 def test_write_then_read_round_trip(tmp_path, make_server):
-    path = tmp_path / "sub" / "list.txt"
-    servers = [
-        make_server("NL#1", "1.1.1.1", ping = 10.0, icmp_ok = True, icmp_rtt = 9.0, open_ports = {443: 11.0}),
-        make_server("SE#2", "2.2.2.2"),
-    ]
+    path = tmp_path / "sub" / "list.json"
+    servers = [make_server("NL#1", "1.1.1.1", ping = 10.0), make_server("SE#2", "2.2.2.2")]
     write_server_list(path, servers, free_only = False)
-    entries = read_server_list(path)
-    assert [(name, ip) for name, ip, _ in entries] == [("NL#1", "1.1.1.1"), ("SE#2", "2.2.2.2")]
-    assert entries[0][2]["ping"] == 10.0 and entries[0][2]["tcp"] == {443: 11.0}
-    assert entries[1][2] is None
+    assert read_server_list(path) == [("NL#1", "1.1.1.1"), ("SE#2", "2.2.2.2")]
+    assert not list(path.parent.glob("*.tmp"))
 
 
-def test_read_server_list_skips_comments_blank_lines_and_accepts_name_only(tmp_path):
-    path = tmp_path / "list.txt"
-    path.write_text("# comment\n\nNL#1\nSE#2 2.2.2.2 load=3\n", encoding = "utf-8")
-    entries = read_server_list(path)
-    assert [(name, ip) for name, ip, _ in entries] == [("NL#1", None), ("SE#2", "2.2.2.2")]
+def test_unicode_survives(tmp_path, make_server):
+    path = tmp_path / "list.json"
+    write_server_list(path, [make_server("Z\u00fcrich#1", "1.1.1.1")], free_only = False)
+    assert read_server_list(path) == [("Z\u00fcrich#1", "1.1.1.1")]
+
+
+@pytest.mark.parametrize("text", ["# just notes", "[]", '{"servers": 5}', ""])
+def test_read_rejects_a_file_that_is_not_a_server_list(tmp_path, text):
+    path = tmp_path / "list.json"
+    path.write_text(text, encoding = "utf-8")
+    with pytest.raises(ValueError, match = "not a server list"):
+        read_server_list(path)
 
 
 def test_match_server_list_keeps_file_order_and_skips_missing(tmp_path, make_server):
     a = make_server("A#1", "1.1.1.1")
     b = make_server("B#2", "2.2.2.2")
     c = make_server("C#3", "3.3.3.3")
-    entries = [("C#3", "3.3.3.3", None), ("A#1", "1.1.1.1", None), ("GONE#9", "9.9.9.9", None)]
-    matched = match_server_list([a, b, c], entries, tmp_path / "list.txt")
-    assert matched == [c, a]
+    entries = [("C#3", "3.3.3.3"), ("A#1", "1.1.1.1"), ("GONE#9", "9.9.9.9")]
+    assert match_server_list([a, b, c], entries, tmp_path / "list.md") == [c, a]
 
 
 def test_match_server_list_by_name_only_matches_every_entry_ip(tmp_path, make_server):
     first = make_server("A#1", "1.1.1.1")
     second = make_server("A#1", "1.1.1.2")
     other = make_server("B#2", "2.2.2.2")
-    matched = match_server_list([first, second, other], [("A#1", None, None)], tmp_path / "list.txt")
-    assert matched == [first, second]
-
-
-def test_match_server_list_attaches_saved_ping_and_score(tmp_path, make_server):
-    server = make_server("A#1", "1.1.1.1", load = 0)
-    info = {"ping": 10.0, "icmpOk": True, "icmpRtt": 0.0, "tcp": {443: 0.0}}
-    match_server_list([server], [("A#1", "1.1.1.1", info)], tmp_path / "list.txt")
-    assert server.ping == 10.0
-    assert server.open_ports == {443: 0.0}
-    assert server.score == 15  # tcp 10 + icmp 5 at zero latency and zero load
+    assert match_server_list([first, second, other], [("A#1", None)], tmp_path / "list.md") == [first, second]

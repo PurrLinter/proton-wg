@@ -5,20 +5,27 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import sys
 import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
 
-from proton.session.exceptions import ProtonAPIError
+from proton.session.exceptions import ProtonAPIAuthenticationNeeded, ProtonAPIError
 from proton.vpn.session.session import VPNSession
 
 from proton_wg.configs.keys import get_key_pair
 from proton_wg.configs.registration import register_config
-from proton_wg.configs.writer import generate_config, read_existing_configs
+from proton_wg.certs import list_account_certs, plan_certs
+from proton_wg.configs.ranks import mark_out_of_ranking, rename_for_ranks
+from proton_wg.configs.writer import generate_config, read_local_configs
+from proton_wg.errors import explain
 from proton_wg.jobs import clear_job, job_id, job_path, new_job, save_job, warn_changed_options
 from proton_wg.net.wireguard_probe import UDP_PING_AVAILABLE, UDP_SETTLE_SECONDS, udp_ping_ports
+from proton_wg.limits import make_room
 from proton_wg.options import Options
+from proton_wg.prune import offer_prune
+from proton_wg.revoke import revoke_certificate
 from proton_wg.ratelimit import COOLDOWN_RECOVER_AFTER, AdaptiveCooldown, retry_after_seconds
 from proton_wg.revoke import revoke_all_certificates
 from proton_wg.servers.scoring import score_server
@@ -81,6 +88,7 @@ async def provision_configs(session: VPNSession, servers, options: Options, allo
         options.udp_ping = False
 
     skipped = 0
+    fresh_run = False
     already_done = 0
     carried_cooldown = 0.0
     pending = []
@@ -103,22 +111,42 @@ async def provision_configs(session: VPNSession, servers, options: Options, allo
             revoked = True
             carried_cooldown = outcome.cooldown_seconds
 
-        # only create a config when it adds connectivity: a different entry ip, server key or port
-        # that no .conf in --dir (or earlier in this run) already covers. After --revokeall nothing counts as
+        # only create a certificate when it adds something: servers whose config here is still valid are skipped,
+        # ones close to expiry are renewed (the new certificate replaces the file), and a valid certificate that
+        # exists on the account without a config here is not duplicated. After --revokeall nothing counts as
         # covered, because the old configs no longer work
-        known = {} if (options.force or revoked) else read_existing_configs(Path(options.dir))
-        for server in servers:
-            ports = server.endpoint_ports or [options.port]
-            key = (server.entry_ip, server.public_key)
-            if (not options.force and not revoked and set(ports) <= known.get(key, set())):
-                ui.detail(f"skip: {server.name} {server.entry_ip} port(s) {','.join(str(port) for port in ports)} already covered by an existing config")
-                continue
-            pending.append(server)
-            known.setdefault(key, set()).update(ports)
+        local = [] if revoked else read_local_configs(Path(options.dir))
+        account = None if options.session else await list_account_certs(session)
+        plan = plan_certs(servers, local, account, options, time.time())
+        confirm_replacements(plan)
+        report_plan(plan, options)
 
+        # servers that keep their config get the file name of their new rank (the scoring changes from run to run)
+        renamed = rename_for_ranks([server for server, _ in plan.covered], local)
+        if (renamed):
+            ui.say(f"rank: renamed {renamed} existing config file(s) to their new rank")
+        if (not options.session and servers):
+            dropped = mark_out_of_ranking(servers, local)
+            if (dropped):
+                ui.say(f"rank: {dropped} config file(s) are not in the current list any more and now start with xx- instead of a rank")
+
+        allowed, cancelled = await make_room(session, options, plan, account, local, servers)
+        if (cancelled):
+            return 5
+        wanted = {id(server) for server in plan.renew + plan.new}
+        creating = [server for server in servers if id(server) in wanted]
+        left_out = []
+        if (allowed is not None and len(creating) > allowed):
+            left_out = creating[allowed:]
+            creating = creating[:allowed]
+        # a replaced certificate frees the room it takes, so replacements are never cut by the limit
+        keep = {id(server) for server in creating} | {id(server) for server, _ in plan.replace}
+        pending = [server for server in servers if id(server) in keep]
+        if (left_out):
+            ui.say(ui.paint(f"limit: {len(left_out)} server(s) will NOT get a certificate this run because the account limit would be exceeded: "
+                            + ", ".join(server.device_name for server in left_out[:8]) + (" ..." if len(left_out) > 8 else ""), "yellow"))
         skipped = len(servers) - len(pending)
-        if (skipped):
-            ui.say(f"skip: {skipped} server(s) without any connectivity change (use --force to create them anyway)")
+        fresh_run = True
 
         if (pending):
             job = new_job(options, pending)  # from here on an interruption can be continued
@@ -135,6 +163,9 @@ async def provision_configs(session: VPNSession, servers, options: Options, allo
         ui.say("udp: after each key is registered, every WireGuard UDP port is tested with a real handshake (during the cooldown)")
 
     created = 0
+    renewed = 0
+    replaced = 0
+    refusals = 0
     failed = 0
     stats = UdpStats()
     bar = ui.progress("generate", len(pending))
@@ -149,7 +180,7 @@ async def provision_configs(session: VPNSession, servers, options: Options, allo
             if (last_request is not None):
                 remaining = cooldown.seconds - (time.monotonic() - last_request)
                 if (remaining > 0):
-                    if (not ui.live):
+                    if (not ui.boxed):
                         ui.say(f"cooldown: waiting {remaining:.0f} s before the next request...")
                     await ui.wait(remaining, "cooldown")
 
@@ -161,6 +192,13 @@ async def provision_configs(session: VPNSession, servers, options: Options, allo
                     job["cooldown_seconds"] = cooldown.seconds
                     save_job(options, job)
 
+                # --replace-lost: the old certificate of this server has no config any more, so it is useless here
+                if (server.revoke_serial):
+                    await revoke_certificate(session, server.revoke_serial)  # 0 = already gone, fine
+                    ui.detail(f"replace: revoked the old certificate {server.revoke_serial} of {server.device_name}")
+                    server.revoke_serial = None
+                    replaced += 1
+
                 # get unique keys for each server
                 keys = await get_key_pair(session)
                 if (len(keys) < 2):
@@ -170,8 +208,8 @@ async def provision_configs(session: VPNSession, servers, options: Options, allo
                     bar.update(1, f"{server.device_name} {ui.BAD} no key pair")
                     break
 
-                serial_number = await register_config(session, server, keys, options)
-                if (serial_number == ""):
+                registration = await register_config(session, server, keys, options)
+                if (registration is None):
                     logger.error(f"failed to register server {server.name}")
                     failed += 1
                     bar.counts = f"{created} done {ui.DOT} {failed} failed"
@@ -181,8 +219,14 @@ async def provision_configs(session: VPNSession, servers, options: Options, allo
                 if (cooldown.succeeded()):
                     ui.detail(f"cooldown: no rate limit for a while, lowering the cooldown to {cooldown.seconds:g} s")
                 await verify_udp_ports(server, keys, options, allowed_udp_ports, stats)
-                await generate_config(server, keys, serial_number, options, allowed_udp_ports)
+                written = await generate_config(server, keys, registration.serial, options, allowed_udp_ports, registration.expires)
+                for old in (server.replace_paths or []):
+                    if (Path(old) not in written and Path(old).is_file()):
+                        Path(old).unlink()  # leftover file of the replaced certificate (ie another port layout)
+                refusals = 0
                 created += 1
+                if (server.replace_paths):
+                    renewed += 1
                 bar.counts = f"{created} done {ui.DOT} {failed} failed" if failed else f"{created} done"
                 bar.update(1, f"{server.device_name} {ui.OK_SYMBOL} port {server.endpoint_ports[0] if server.endpoint_ports else options.port}")
                 if (job is not None):
@@ -191,8 +235,23 @@ async def provision_configs(session: VPNSession, servers, options: Options, allo
                     save_job(options, job)
                 break
             except ProtonAPIError as e:
-                if (getattr(e, "http_code", None) != 429):
-                    raise
+                code = getattr(e, "http_code", None)
+                if (code != 429):
+                    if (isinstance(e, ProtonAPIAuthenticationNeeded) or code not in (400, 403, 409, 422)):
+                        raise  # not about this server: the top level explains it
+                    # Proton refused this one certificate. A few refusals in a row almost always mean the account limit
+                    problem = explain(e)
+                    failed += 1
+                    refusals += 1
+                    ui.say(f"refused: {server.device_name}: {problem.message}")
+                    bar.counts = f"{created} done {ui.DOT} {failed} failed"
+                    bar.update(1, f"{server.device_name} {ui.BAD} refused")
+                    if (refusals >= 3):
+                        bar.close()
+                        ui.say(ui.paint(f"Proton refused {refusals} certificate requests in a row. Most likely your account reached its certificate limit.", "red", "bold"))
+                        ui.say("  Free room with --prune (or revoke old ones on account.proton.me/u/0/vpn/WireGuard), then run again to continue.")
+                        return 5
+                    break
                 last_request = time.monotonic()
                 before = cooldown.seconds
                 if (not cooldown.rate_limited(retry_after_seconds(e))):
@@ -219,5 +278,46 @@ async def provision_configs(session: VPNSession, servers, options: Options, allo
     elif (left):
         ui.say(f"job: {len(left)} server(s) could not be done (key or registration failed) and stay in {job_path(options)}: run again to retry them")
 
-    ui.say(f"done: {created} server(s) configured in {options.dir}" + (f" (plus {already_done} in earlier run(s))" if already_done else "") + (f", {skipped} skipped (no connectivity change)" if skipped else ""))
+    if (fresh_run and servers and not left and failed == 0):
+        await offer_prune(session, options, servers)
+
+    ui.say(f"done: {created} server(s) configured in {options.dir}" + ((f" ({renewed} renewed)" if renewed else "") + (f" ({replaced} old certificate(s) replaced)" if replaced else "")) + (f" (plus {already_done} in earlier run(s))" if already_done else "") + (f", {skipped} skipped (no connectivity change)" if skipped else ""))
     return 0
+
+
+def report_plan(plan, options: Options) -> None:
+    """Tell what will be skipped, renewed and created, and why."""
+    if (plan.covered):
+        ui.say(f"skip: {len(plan.covered)} server(s) already have a config here with a certificate valid for more than {options.renew_days} day(s) (use --force to create them anyway)")
+        for server, config in plan.covered:
+            ui.detail(f"skip: {server.name} {server.entry_ip} is covered by {config.path.name}")
+    if (plan.foreign):
+        names = ", ".join(server.device_name for server, _ in plan.foreign[:8]) + (" ..." if len(plan.foreign) > 8 else "")
+        ui.say(f"skip: {len(plan.foreign)} server(s) already have a valid certificate on your account but no config file in {options.dir}: {names}")
+        ui.say("  No new certificate is created for them. Proton shows a private key only once, so a lost config cannot be rebuilt. "
+               "Use --replace-lost to revoke the old certificate and issue a new one (or --force to add another one).")
+    if (plan.replace):
+        ui.say(f"replace: {len(plan.replace)} lost certificate(s) are revoked and reissued")
+    if (plan.renew):
+        ui.say(f"renew: {len(plan.renew)} config(s) expire within {options.renew_days} day(s) or already expired; a new certificate replaces each file: "
+               + ", ".join(server.device_name for server in plan.renew[:8]) + (" ..." if len(plan.renew) > 8 else ""))
+    if (plan.new):
+        ui.say(f"new: {len(plan.new)} server(s) need a certificate")
+    if (not plan.new and not plan.renew and not plan.replace):
+        ui.say("certs: nothing to create.")
+
+
+def confirm_replacements(plan) -> None:
+    """--replace-lost revokes certificates, which can stop another device that uses them: ask in a terminal."""
+    if (not plan.replace):
+        return
+    names = ", ".join(server.device_name for server, _ in plan.replace[:8]) + (" ..." if len(plan.replace) > 8 else "")
+    ui.say(f"replace: {len(plan.replace)} server(s) have a certificate on your account but no config here: {names}")
+    ui.say("  Proton shows a private key only once, so those configs cannot be rebuilt. Their old certificates will be revoked "
+           "and new ones issued. Any other device that uses the old ones stops working.")
+    if (sys.stdin.isatty() and not ui.confirm("Revoke the old certificates and issue new ones?", default = False)):
+        for server, cert in plan.replace:
+            server.revoke_serial = None
+            plan.foreign.append((server, cert))
+        plan.replace.clear()
+        ui.say("replace: kept the old certificates, those servers are skipped.")

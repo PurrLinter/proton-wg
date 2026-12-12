@@ -1,4 +1,4 @@
-"""-l: show the selected servers and save them to the list file."""
+"""Show the selected servers and save them to the list file."""
 
 from __future__ import annotations
 
@@ -9,27 +9,41 @@ from proton_wg.servers.listfile import server_summary, write_server_list
 from proton_wg.ui import ui
 
 
-def list_servers(servers, options: Options, policy):
-    # best score first, ties go to the lower ping. Servers without a score (--no-ping) keep their order at the end.
-    # --lowload / --lowping are explicit other sort orders, so they are left alone
-    sort_note = ""
+def sort_note_for(options: Options) -> str:
     if (options.low_load or options.low_ping):
-        sort_note = "Sorted as requested (--lowload / --lowping), not by score."
-    else:
-        servers = sorted(servers, key = lambda x: (x.score is None, -(x.score or 0), x.ping if x.ping is not None else float("inf")))
-        sort_note = "Sorted by score, best first (ties: lower ping). Configs are generated in this order."
+        return "Sorted as requested (--lowload / --lowping), not by score."
+    if (options.ping):
+        return "Sorted by score, best first (ties: lower ping). Configs are generated in this order."
+    return "Sorted by lowest load (no ping test, so no score). Configs are generated in this order."
 
-    if (ui.live):
+
+def limit_note_for(options: Options) -> str:
+    if (options.limit == -1):
+        return "no limit"
+    return f"best {options.limit}" + (" (default)" if options.limit_is_default else "")
+
+
+def save_server_list(servers, options: Options, policy) -> None:
+    """Written on every run, hidden, in the output folder."""
+    if (not servers):
+        return
+    try:
+        write_server_list(Path(options.list_path), servers, policy.free_only, sort_note_for(options), limit_note_for(options))
+        ui.say(f"list file: saved {len(servers)} server(s) to {options.list_path}")
+    except OSError as e:
+        ui.say(f"list file: WARNING could not write {options.list_path} ({e.strerror or e})")
+
+
+def list_servers(servers, options: Options, policy):
+    """--no-certs: show the selection. The list file itself is written by save_server_list on every run."""
+    if (ui.boxed):
         print_server_table(servers)
     else:
         for server in servers:
             ui.say(f"config: {server_summary(server)}")
-
-    if (servers):
-        write_server_list(Path(options.list_path), servers, policy.free_only, sort_note)
-        ui.say(f"list file: saved {len(servers)} server(s) to {options.list_path}. Edit it if you like, then run again without -l to generate configs for only these servers")
-    else:
-        ui.say(f"list file: no servers matched, {options.list_path} was not changed")
+    if (not servers):
+        ui.say("list: no servers matched")
+    ui.say("No certificates or config files were created (--no-certs).")
 
 
 def print_server_table(servers) -> None:

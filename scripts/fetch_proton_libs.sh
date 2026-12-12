@@ -21,4 +21,10 @@ fetch() {  # fetch <repo> <version>
 fetch python-proton-core "$CORE_VERSION"
 fetch python-proton-vpn-api-core "$API_CORE_VERSION"
 fetch python-proton-vpn-logger "$LOGGER_VERSION"
+# Upstream bug: dns.py uses "\d" in a non-raw string -> SyntaxWarning on Python 3.12+. Make it a raw string (idempotent).
+dns_py="$root/vendor/proton/session/transports/utils/dns.py"
+if [ -f "$dns_py" ]; then
+    sed -i 's|re\.compile("(?!-)\[A-Z\\d-\]{1,63}(?<!-)\$"|re.compile(r"(?!-)[A-Z\\d-]{1,63}(?<!-)$"|' "$dns_py"
+fi
+
 echo "Proton libraries are in $root/vendor/proton"

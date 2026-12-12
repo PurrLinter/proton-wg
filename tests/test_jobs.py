@@ -64,3 +64,10 @@ def test_warn_changed_options_reports_only_differences(options, capsys):
 def test_warn_changed_options_silent_when_unchanged(options, capsys):
     warn_changed_options({"options": job_options(options)}, options)
     assert capsys.readouterr().out == ""
+
+
+def test_renewal_paths_survive_a_job_round_trip(make_server):
+    from proton_wg.jobs import server_from_dict, server_to_dict
+    server = make_server(replace_paths = ["configs/NL-55.conf"], exit_country = "NL", kind = "tor", extras = ["p2p"])
+    again = server_from_dict(server_to_dict(server))
+    assert again.replace_paths == ["configs/NL-55.conf"] and again.exit_country == "NL" and again.kind == "tor" and again.extras == ["p2p"]

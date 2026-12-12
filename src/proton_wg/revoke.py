@@ -97,7 +97,7 @@ async def revoke_all_certificates(session: VPNSession, options: Options) -> Revo
             serial_number = str(certificate.get("SerialNumber"))
             while (True):  # again with a longer cooldown after a rate limit
                 if (requests > 0 and cooldown.seconds > 0):
-                    if (not ui.live):
+                    if (not ui.boxed):
                         ui.say(f"revoke: waiting {cooldown.seconds:g} s before the next request...")
                     await ui.wait(cooldown.seconds, "revoke cooldown")
                 requests += 1
@@ -159,3 +159,42 @@ async def revoke_all_certificates(session: VPNSession, options: Options) -> Revo
         ui.say(f"revoke: NOTE the {local_configs} .conf file(s) already in {options.dir} belong to revoked keys and no longer work. "
               f"Move or delete them: new files with the same name get a -2 suffix.")
     return RevokeOutcome(True, carried_cooldown)
+
+
+@dataclass
+class RevokeResult:
+    revoked: list  # serials Proton revoked (or reported as already gone)
+    failed: list   # serials that could not be revoked
+    stopped: str = ""  # why it stopped early (rate limit), empty when it went through
+
+
+async def revoke_serials(session: VPNSession, serials: list, options: Options, label: str = "revoke") -> RevokeResult:
+    """Revokes the given certificates one by one, with the same adaptive wait after a rate limit as --revokeall."""
+    cooldown = AdaptiveCooldown(options.revoke_base)
+    result = RevokeResult([], [])
+    bar = ui.progress(label, len(serials))
+    for index, serial_number in enumerate(serials):
+        while (True):
+            if (index > 0 and cooldown.seconds > 0):
+                await ui.wait(cooldown.seconds, f"{label} cooldown")
+            try:
+                await revoke_certificate(session, serial_number)  # 0 = it was not there any more, which is fine too
+                result.revoked.append(serial_number)
+                cooldown.succeeded()
+                break
+            except ProtonAPIError as e:
+                if (getattr(e, "http_code", None) == 429):
+                    if (cooldown.rate_limited(retry_after_seconds(e))):
+                        ui.say(ui.paint(f"RATE LIMIT: Proton answered HTTP 429 while revoking. Waiting {cooldown.seconds:g} s and retrying.", "yellow", "bold"))
+                        continue
+                    result.failed.extend(serials[index:])
+                    result.stopped = "Proton keeps refusing the revoke requests (HTTP 429)"
+                    bar.close()
+                    return result
+                ui.say(f"{label}: FAILED for {serial_number} ({describe_api_error(e)})")
+                result.failed.append(serial_number)
+                break
+        bar.counts = f"{len(result.revoked)} revoked"
+        bar.update(1, serial_number)
+    bar.close()
+    return result

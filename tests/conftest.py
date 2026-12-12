@@ -5,13 +5,23 @@ from types import SimpleNamespace
 import pytest
 
 from proton_wg.models import ServerItem
+from proton_wg.net.proxy import ENV_VARS
 from proton_wg.options import Options
+
+
+@pytest.fixture(autouse = True)
+def isolated_environment(tmp_path, monkeypatch):
+    """No test may see the developer's real saved settings, Proton store or proxy variables."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for name in ENV_VARS + ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising = False)
 
 
 @pytest.fixture
 def options(tmp_path):
     """Default Options writing into a temp directory."""
-    return Options(dir = str(tmp_path), list_path = str(tmp_path / "proton-servers.txt"))
+    return Options(dir = str(tmp_path), list_path = str(tmp_path / ".proton-servers.json"))
 
 
 @pytest.fixture

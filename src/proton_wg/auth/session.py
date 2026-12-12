@@ -1,19 +1,28 @@
-"""Sign in to Proton, reuse a saved login, sign out and forget."""
+"""Sign in to Proton, reuse the login stored by Proton's own libraries, sign out and forget.
+
+The login (session token, never the password) is kept by proton-core in its own store: ~/.config/Proton
+(the folder name and place come from proton-core). The Proton VPN app uses the same store, so a login made
+there is found here and the other way round. This tool keeps no login file of its own."""
 
 from __future__ import annotations
 
 import logging
+import os
+import sys
+from pathlib import Path
 from typing import cast
 
 from proton.keyring.textfile import KeyringBackendJsonFiles
 from proton.loader import Loader
 from proton.session.environments import ProdEnvironment
+from proton.session.exceptions import ProtonAPIAuthenticationNeeded, ProtonAPIError
 from proton.session.transports.aiohttp import AiohttpTransport
 from proton.sso import ProtonSSO
+from proton.utils import ExecutionEnvironment
 from proton.vpn.session.session import VPNSession
 
-from proton_wg.auth.store import delete_login_file, login_file_path, read_login_file, write_login_file
 from proton_wg.constants import PROTONVPN_APP_VERSION, USER_AGENT
+from proton_wg.errors import UserError
 from proton_wg.options import Options
 from proton_wg.ui import ui
 
@@ -22,9 +31,34 @@ logger = logging.getLogger(__name__)
 
 def configure_proton_loader() -> None:
     """Tell proton-core which transport, keyring and environment implementations to use."""
+    keyrings = {"KeyringBackendJsonFiles": KeyringBackendJsonFiles}
+    try:
+        # when python-proton-keyring-linux is installed the Proton VPN app keeps its login in the system keyring
+        # (Secret Service); offering it here lets both find the same login. Optional, not needed otherwise.
+        from proton.keyring_linux import KeyringBackendLinuxSecretService  # type: ignore
+        keyrings["KeyringBackendLinuxSecretService"] = KeyringBackendLinuxSecretService
+    except Exception:
+        pass
     Loader.set_all("transport", {"AiohttpTransport": AiohttpTransport})
-    Loader.set_all("keyring", {"KeyringBackendJsonFiles": KeyringBackendJsonFiles})
+    Loader.set_all("keyring", keyrings)
     Loader.set_all("environment", {"prod": ProdEnvironment})
+
+
+def proton_store_path() -> Path:
+    """Where proton-core keeps the login (shown to the user)."""
+    return Path(ExecutionEnvironment().path_config)
+
+
+def remove_legacy_login_file() -> None:
+    """Older versions of this tool kept a copy of the token in ~/.config/proton-wg/login.json. It is not used any more."""
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    legacy = Path(base) / "proton-wg" / "login.json"
+    try:
+        if (legacy.exists()):
+            legacy.unlink()
+            ui.say(f"login: removed the old login copy {legacy}; the login now lives only in Proton's own store ({proton_store_path()})")
+    except OSError:
+        pass
 
 
 def is_logged_in(session) -> bool:
@@ -34,80 +68,50 @@ def is_logged_in(session) -> bool:
     return bool(logged_in)
 
 
-async def check_saved_session(session, source: str):
-    """Returns (usable session or None, whether a saved login existed at all)."""
+async def check_saved_session(session):
+    """The session when the saved login still works, None when Proton refused it.
+    A network problem is NOT treated as 'refused': it is raised, so a dead proxy is not mistaken for a bad login."""
     if (not is_logged_in(session)):
-        return None, False
+        return None
     try:
-        logger.info(f"Found a saved login ({source}), checking that it still works")
+        logger.info("Found a saved login, checking that it still works")
         await session.fetch_session_data()  # needs a valid token, so an expired or revoked login is noticed here
-        return session, True
-    except Exception as e:
-        ui.say(f"login: the saved login ({source}) could not be used ({e}), signing in again")
-        return None, True
+        return session
+    except ProtonAPIAuthenticationNeeded:
+        ui.say("login: the saved login has expired or was revoked, signing in again")
+        return None
+    except ProtonAPIError as e:
+        if (getattr(e, "http_code", None) in (400, 401, 403, 422)):
+            ui.say("login: Proton refused the saved login, signing in again")
+            return None
+        raise
 
 
 async def restore_session(sso, username: str):
-    """The login of an earlier run, when it is still valid. None means: sign in normally."""
-    # 1. Proton's own keyring entry
-    session = None
+    """The login stored by Proton's libraries (or by the Proton VPN app), when it is still valid."""
     try:
         if (username):
             session = cast(VPNSession, sso.get_session(username, override_class = VPNSession))
         else:
             session = cast(VPNSession, sso.get_default_session(override_class = VPNSession))
     except Exception as e:
-        ui.say(f"login: Proton's saved login could not be read ({e})")
-
-    if (session is not None):
-        restored, existed = await check_saved_session(session, "Proton keyring")
-        if (restored is not None):
-            return restored
-        if (existed):
-            return None  # it was there but the server refused it; the login file holds the same token
-
-    # 2. this script's own login file
-    state = read_login_file()
-    if (state is None or (username and str(state.get("AccountName", "")).lower() != username.lower())):
+        ui.say(f"login: the stored login could not be read ({e})")
         return None
-    try:
-        session = cast(VPNSession, sso.get_session(None, override_class = VPNSession))  # blank session, keyring observer attached
-        session.__setstate__(state)
-    except Exception as e:
-        ui.say(f"login: the saved login file could not be read ({e})")
-        return None
-    restored, _ = await check_saved_session(session, "login file")
-    return restored
-
-
-def save_login(session, options: Options) -> None:
-    """Keep the login for the next run (session token only, never the password)."""
-    if (not options.remember):
-        return
-    try:
-        if (not session.authenticated):
-            return
-        state = dict(session.__getstate__())
-        state.pop("vpn", None)  # rebuilt after every restore, no need to keep keys around
-        if (state):
-            write_login_file(state)
-            logger.info(f"Saved the login to {login_file_path()}")
-    except Exception as e:
-        ui.say(f"login: could not save the login ({e})")
+    return await check_saved_session(session) if session is not None else None
 
 
 async def login(options: Options) -> VPNSession:
     username, password = options.username, options.password
     ui.busy("Signing in to Proton...")
-
-    sso = ProtonSSO(user_agent = USER_AGENT, appversion = PROTONVPN_APP_VERSION)
+    remove_legacy_login_file()
 
     if (options.remember):
+        sso = ProtonSSO(user_agent = USER_AGENT, appversion = PROTONVPN_APP_VERSION)
         session = await restore_session(sso, username)
         if (session is not None):
             name = getattr(session, "AccountName", None) or username or "your account"
-            ui.ok(f"Signed in as {name} (saved login, no password needed)")
-            save_login(session, options)
+            ui.ok(f"Signed in as {name} (stored login, no password needed)")
+            options.session_is_shared = True
             return session
 
     # a normal sign in: ask for whatever was not given
@@ -116,86 +120,80 @@ async def login(options: Options) -> VPNSession:
     if (not password):
         password = ui.ask("Proton password", secret = True)
     if (not username or not password):
-        raise Exception("username and password are required")
+        raise UserError("A username and a password are required to sign in.")
     ui.busy("Signing in to Proton...")
     logger.info(f"Logging in to ProtonVPN with username {username}...")
 
-    session = cast(VPNSession, sso.get_session(username, override_class = VPNSession))
-
-    logger.info("Authenticating credentials with ProtonVPN")
+    if (options.remember):
+        # persisted by proton-core in its own store, where the Proton VPN app finds it as well
+        session = cast(VPNSession, sso.get_session(username, override_class = VPNSession))
+        options.session_is_shared = True
+    else:
+        # --no-remember: a private session that is never written to Proton's store (so a login made in the
+        # Proton VPN app is left alone) and that is signed out at the end
+        session = VPNSession(PROTONVPN_APP_VERSION, USER_AGENT)
 
     login_result = await session.login(username, password)
     if (not login_result.authenticated):
-        raise Exception("Authentication credentials are invalid")
+        raise UserError("Wrong username or password.")
 
     if (login_result.twofa_required):
         twofa_code = ui.ask("2FA code", plain_prompt = "Enter 2FA code for account: ", hint = "from your authenticator app").strip()
         logger.info("Verifying 2FA code...")
         login_result = await session.provide_2fa(twofa_code)
         if login_result.twofa_required:
-            raise Exception("Invalid 2FA code")
+            raise UserError("The 2FA code was not accepted.")
 
     if (not login_result.success):
-        raise Exception("Unable to authenticate to ProtonVPN")
-
-    logger.info("Fetching client session data")
+        raise UserError("Proton did not accept the sign in.")
 
     await session.fetch_session_data()
 
     logger.info("Logged in to ProtonVPN")
     ui.ok(f"Signed in as {username}")
-    save_login(session, options)
-    if (options.remember and options.no_logout):
-        ui.say("login: saved, so the next run needs no password (only the session token is kept, never your password). Run with --forget to log out and delete it")
-
+    if (options.remember):
+        ui.say(f"login: stored in Proton's own store ({proton_store_path()}), shared with the Proton VPN app; "
+               "the next run needs no password. Run with --forget to remove it")
     return session
 
 
 async def logout(session: VPNSession) -> None:
-    delete_login_file()
     if (session.authenticated):
         logger.info("Logging out...")
         await session.async_logout()
-
     logger.info("Logged out from ProtonVPN")
 
 
 async def forget_login(options: Options) -> int:
-    """--forget: log out of the saved login (on Proton's side too, if reachable), delete it locally and stop."""
+    """--forget: log out of the stored login (on Proton's side too, if reachable) and delete it, then stop."""
     sso = ProtonSSO(user_agent = USER_AGENT, appversion = PROTONVPN_APP_VERSION)
     username = options.username
-    sessions = []
     try:
-        sessions.append(cast(VPNSession, sso.get_session(username, override_class = VPNSession) if username
-                             else sso.get_default_session(override_class = VPNSession)))
+        session = cast(VPNSession, sso.get_session(username, override_class = VPNSession) if username
+                       else sso.get_default_session(override_class = VPNSession))
     except Exception as e:
-        ui.say(f"forget: Proton's saved login could not be read ({e})")
-    state = read_login_file()
-    if (state is not None and (not username or str(state.get("AccountName", "")).lower() == username.lower())):
-        try:
-            file_session = cast(VPNSession, sso.get_session(None, override_class = VPNSession))
-            file_session.__setstate__(state)
-            sessions.append(file_session)
-        except Exception as e:
-            ui.say(f"forget: the saved login file could not be read ({e})")
+        ui.say(f"forget: the stored login could not be read ({e})")
+        session = None
 
-    found = False
-    done = set()  # the keyring and the login file usually hold the same session
-    for session in sessions:
-        if (not session.authenticated or session.UID in done):
-            continue
-        done.add(session.UID)
-        found = True
-        name = session.AccountName or "the account"
-        try:
-            await session.logout()
-            ui.ok(f"Logged out {name} from Proton")
-        except Exception as e:
-            # no network or proxy down: still wipe it locally so it is never used again
-            ui.say(f"forget: could not reach Proton to log out {name} ({e}), deleting the local login anyway")
-            session._requests_lock()
-            session._clear_local_data()
-            session._requests_unlock()
-    delete_login_file()
-    ui.say("forget: saved login deleted." if found else "forget: there was no saved login.")
+    if (session is None or not session.authenticated):
+        ui.say("forget: there was no stored login.")
+        return 0
+
+    name = session.AccountName or "the account"
+    if (sys.stdin.isatty()):
+        ui.say(f"forget: the login for {name} is stored in {proton_store_path()}, which the Proton VPN app shares. "
+               "Removing it also signs that app out.")
+        if (not ui.confirm("Remove it?", default = False)):
+            ui.say("forget: nothing changed.")
+            return 0
+    try:
+        await session.logout()
+        ui.ok(f"Logged out {name} from Proton")
+    except Exception as e:
+        # no network or proxy down: still wipe it locally so it is never used again
+        ui.say(f"forget: could not reach Proton to log out {name} ({e}), deleting the local login anyway")
+        session._requests_lock()
+        session._clear_local_data()
+        session._requests_unlock()
+    ui.say("forget: stored login deleted.")
     return 0

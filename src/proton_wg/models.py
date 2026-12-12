@@ -23,4 +23,11 @@ class ServerItem:
     score: int | None = None  # connectivity score, only set when --ping is used
     udp_ports: dict | None = None  # {WireGuard UDP port that answered a handshake: ms}, only known during generation
     endpoint_ports: list | None = None  # WireGuard UDP ports for the config, lowest latency first = the active Endpoint
+    rank: int | None = None  # place in the scored list (1 = best), written in the config file name
+    revoke_serial: str | None = None  # a lost certificate to revoke before this server gets a new one
+    exit_country: str = ""  # two letter code of the country the traffic leaves from
+    entry_country: str = ""
+    kind: str = "normal"  # normal, secure-core or tor
+    extras: list | None = None  # other features: p2p, streaming, ipv6
+    replace_paths: list | None = None  # existing config files this server's new certificate replaces (renewal)
     port_source: str | None = None  # why those ports: udp (handshake answered), tcp (TCP ping answered), default (no evidence), explicit (--endpointports)
